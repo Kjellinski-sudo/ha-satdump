@@ -54,6 +54,92 @@ def stats_speichern(s):
     os.replace(tmp, DATEN)
 
 
+ALBUM_JSON = "/run/readsb/album.json"      # wird von tar1090 als /data/album.json ausgeliefert
+MAX_BESONDERE = 1500
+
+
+def kategorie(a):
+    """Sammelalbum-Kategorie eines Fliegers oder '' (normal)."""
+    sq = a.get("squawk") or ""
+    cs = (a.get("flight") or "").strip()
+    flags = a.get("dbFlags") or 0
+    if sq in ("7500", "7600", "7700"):
+        return "notfall"
+    if cs.startswith("CHX") or sq == "0020":
+        return "rettung"
+    if flags & 1:
+        return "militaer"
+    if flags & 2:
+        return "interessant"
+    return ""
+
+
+def album_sammeln(stats, flieger, heute):
+    """Merkt sich Besondere (Rettung, Militaer, Notfall, interessant) mit allen Rekorden
+    und je Typ das erste gesehene Exemplar. Basis fuer die Album-Seite."""
+    jetzt = datetime.datetime.now().isoformat(timespec="seconds")
+    bes = stats.setdefault("besondere", {})
+    fang = stats.setdefault("fang", {})
+    for a in flieger:
+        hx = a.get("hex")
+        if not hx:
+            continue
+        cs = (a.get("flight") or "").strip()
+        typ = a.get("t") or ""
+        t = stats["typen"].get(typ)
+        if t is not None and "hex" not in t:        # erstes Exemplar nachtragen
+            t.update(hex=hx, reg=a.get("r", ""), cs=cs)
+            if t.get("anzahl") == 1 and t.get("erst") == heute:
+                fang.setdefault(heute, []).append(typ)
+        kat = kategorie(a)
+        if not kat:
+            continue
+        if hx not in bes and len(bes) >= MAX_BESONDERE:
+            continue
+        b = bes.setdefault(hx, {"hex": hx, "kat": kat, "erst": jetzt, "tage": [], "sichtungen": 0})
+        if kat != b["kat"] and kat in ("notfall", "rettung"):
+            b["kat"] = kat
+        if b.get("zuletzt", "")[:10] != heute:
+            b["sichtungen"] += 1
+            b["tage"] = (b["tage"] + [heute])[-30:]
+        b["zuletzt"] = jetzt
+        for k, v in (("cs", cs), ("reg", a.get("r", "")), ("typ", typ), ("desc", a.get("desc", "")),
+                     ("squawk", a.get("squawk", "")), ("kategorie_adsb", a.get("category", ""))):
+            if v:
+                b[k] = v
+        alt = a.get("alt_baro")
+        if isinstance(alt, (int, float)):
+            b["max_hoehe_m"] = max(b.get("max_hoehe_m", 0), round(alt * 0.3048))
+            b["min_hoehe_m"] = min(b.get("min_hoehe_m", 99999), round(alt * 0.3048))
+        gs = a.get("gs")
+        if isinstance(gs, (int, float)) and gs < 1500:
+            b["max_kmh"] = max(b.get("max_kmh", 0), round(gs * 1.852))
+        d = a.get("r_dst")
+        if isinstance(d, (int, float)):
+            km = round(d * 1.852, 1)
+            b["max_km"] = max(b.get("max_km", 0), km)
+            b["min_km"] = min(b.get("min_km", 9999), km)
+    for d in sorted(fang)[:-60]:
+        del fang[d]
+
+
+def album_schreiben(stats):
+    """Gesamtes Album als Datei fuer die Seite (/local/flug-album.html)."""
+    typen = [{"typ": k, "desc": v.get("desc", ""), "erst": v.get("erst", ""), "anzahl": v.get("anzahl", 0),
+              "hex": v.get("hex", ""), "reg": v.get("reg", ""), "cs": v.get("cs", "")}
+             for k, v in stats["typen"].items()]
+    data = {"stand": datetime.datetime.now().isoformat(timespec="seconds"),
+            "seit": datetime.date.fromtimestamp(stats["start"]).isoformat(),
+            "typen": sorted(typen, key=lambda x: (x["erst"], x["typ"]), reverse=True),
+            "besondere": sorted(stats.get("besondere", {}).values(), key=lambda x: x.get("zuletzt", ""), reverse=True),
+            "fang": stats.get("fang", {}), "rekord": stats["rekord"],
+            "tage": {d: len(v["hex"]) for d, v in sorted(stats["tage"].items())}}
+    tmp = ALBUM_JSON + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, ALBUM_JSON)
+
+
 def statistik(stats, flieger):
     heute = datetime.date.today().isoformat()
     tag = stats["tage"].setdefault(heute, {"hex": [], "airlines": {}})
@@ -85,6 +171,7 @@ def statistik(stats, flieger):
         if isinstance(gs, (int, float)) and gs * 1.852 > rek.get("kmh", 0) and gs < 800:
             rek.update(kmh=round(gs * 1.852), kmh_cs=cs or hx, kmh_datum=heute)
     tag["hex"] = list(hexe)
+    album_sammeln(stats, flieger, heute)
     for d in sorted(stats["tage"])[:-30]:      # nur 30 Tage aufheben
         del stats["tage"][d]
     # "Fang des Tages": neuer Typ, aber erst nach 3 Tagen Eingewoehnung (sonst ist alles neu)
@@ -281,7 +368,7 @@ def main():
     cfg = ha("config") or {}
     LAT, LON = cfg.get("latitude"), cfg.get("longitude")
     stats = stats_laden()
-    letzte = {"wetter": 0, "pollen": 0, "iss": 0, "speichern": 0}
+    letzte = {"wetter": 0, "pollen": 0, "iss": 0, "speichern": 0, "album": 0}
     while True:
         jetzt = time.time()
         try:
@@ -289,6 +376,9 @@ def main():
                 flieger = json.load(f).get("aircraft", [])
             statistik(stats, flieger)
             details(flieger)
+            if jetzt - letzte["album"] > 60:
+                album_schreiben(stats)
+                letzte["album"] = jetzt
         except Exception as e:
             print("Extras: Flieger", e, flush=True)
         if LAT is not None:
