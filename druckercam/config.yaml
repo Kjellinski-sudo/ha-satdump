@@ -1,5 +1,5 @@
 name: Drucker-Webcam (go2rtc)
-version: "0.1.0"
+version: "0.1.1"
 slug: druckercam
 description: Live-Bild der USB-Webcam am 3D-Drucker (go2rtc + ffmpeg). Läuft nur, solange jemand zuschaut. Nur im Docker-Netz erreichbar (kein offener Port).
 url: https://github.com/Kjellinski-sudo/ha-satdump
@@ -21,7 +21,7 @@ options:
   bildrate: 15
   ausgabe_breite: 1280
   ausgabe_hoehe: 720
-  drehung: -90
+  drehung: "0"
 schema:
   video_geraet: str
   aufloesung: str
