@@ -1,0 +1,31 @@
+name: Drucker-Webcam (go2rtc)
+version: "0.1.0"
+slug: druckercam
+description: Live-Bild der USB-Webcam am 3D-Drucker (go2rtc + ffmpeg). Läuft nur, solange jemand zuschaut. Nur im Docker-Netz erreichbar (kein offener Port).
+url: https://github.com/Kjellinski-sudo/ha-satdump
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+# Kamera (SunplusIT 1080P Webcam) ist /dev/video0, Nummer 1 ist ihr Metadaten-Knoten
+devices:
+  - /dev/video0
+  - /dev/video1
+# Keine veröffentlichten Ports: Home Assistant erreicht die App intern unter
+# rtsp://1791b5d0-druckercam:8554/drucker bzw. http://1791b5d0-druckercam:1984/api/frame.jpeg?src=drucker
+options:
+  video_geraet: /dev/video0
+  aufloesung: 1920x1080
+  bildrate: 15
+  ausgabe_breite: 1280
+  ausgabe_hoehe: 720
+  drehung: -90
+schema:
+  video_geraet: str
+  aufloesung: str
+  bildrate: int(5,30)
+  ausgabe_breite: int(320,1920)
+  ausgabe_hoehe: int(240,1080)
+  drehung: list(0|90|-90|180)
