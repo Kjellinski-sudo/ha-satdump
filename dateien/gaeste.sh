@@ -12,6 +12,29 @@ LINK=https://dateien.kjellh.de
 
 uri() { jq -rn --arg v "$1" '$v|@uri'; }
 
+# Einmal-/Dauerpasswörter der Gäste (nur solange sie gebraucht werden): Datei mit Rechten 600,
+# Anzeige im Dashboard über sensor.dateien_einmalpasswoerter (nur Admin-Dashboard, vom Recorder ausgeschlossen).
+EINMAL=/data/einmalpasswoerter.json
+[ -f "$EINMAL" ] || { echo '{}' > "$EINMAL"; chmod 600 "$EINMAL"; }
+
+passwoerter_melden() {
+    ha_post states/sensor.dateien_einmalpasswoerter "$(jq '{state: (keys | length), attributes: {friendly_name: "Dateien: Gast-Passwörter", icon: "mdi:key-variant", passwoerter: .}}' "$EINMAL")"
+}
+einmal_speichern() {   # BENUTZER PASSWORT
+    (
+        flock 9
+        jq --arg b "$1" --arg p "$2" '.[$b] = $p' "$EINMAL" > "$EINMAL.neu" && chmod 600 "$EINMAL.neu" && mv "$EINMAL.neu" "$EINMAL"
+    ) 9>"$LOCK"
+    passwoerter_melden
+}
+einmal_loeschen() {    # BENUTZER
+    (
+        flock 9
+        jq --arg b "$1" 'del(.[$b])' "$EINMAL" > "$EINMAL.neu" && chmod 600 "$EINMAL.neu" && mv "$EINMAL.neu" "$EINMAL"
+    ) 9>"$LOCK"
+    passwoerter_melden
+}
+
 # Name -> Benutzername: klein, Umlaute umschreiben, nur a-z 0-9 _ -
 benutzername() {
     printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
@@ -67,6 +90,7 @@ gaeste_melden() {
         gaeste: [ .[] | {name, benutzer, recht, ordner, email,
                   bis: (if .bis > 0 then (.bis | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
                   erste_anmeldung: (if .erste_anmeldung then (.erste_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end)} ]}}' "$GAESTE")"
+    passwoerter_melden
 }
 
 gast_anlegen() {
@@ -185,8 +209,8 @@ gast_anlegen() {
     (
         flock 9
         jq --arg n "$name" --arg b "$benutzer" --arg r "$recht" --arg o "$anzeige" --arg e "$email" \
-           --argjson bis "$bis" --argjson j "$jetzt" \
-           --argjson z "$plan" '. + [{name: $n, benutzer: $b, recht: $r, ordner: $o, zugriff: $z, email: $e, bis: $bis, angelegt: $j, erste_anmeldung: null}]' \
+           --arg m "$modus" --argjson bis "$bis" --argjson j "$jetzt" \
+           --argjson z "$plan" '. + [{name: $n, benutzer: $b, recht: $r, ordner: $o, zugriff: $z, email: $e, modus: $m, bis: $bis, angelegt: $j, erste_anmeldung: null}]' \
            "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE"
     ) 9>"$LOCK"
     gaeste_melden
@@ -224,6 +248,7 @@ Ordner: $anzeige · $hinweis
 Gültig: $gueltig
 $cf" ;;
     esac
+    [ "$modus" != selbst ] && einmal_speichern "$benutzer" "$pw"
     pw=""
     ha_post events/dateien_gast_angelegt "$(jq -n --arg b "$benutzer" --arg r "$recht" --arg o "$anzeige" '{benutzer: $b, recht: $r, ordner: $o}')"
 }
@@ -246,6 +271,7 @@ gast_entfernen() {
         jq --arg b "$benutzer" 'map(select(.benutzer != $b))' "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE"
     ) 9>"$LOCK"
     gaeste_melden
+    einmal_loeschen "$benutzer"
     echo "[dateien] Gast „$benutzer“ entfernt ($grund)."
     logbuch "Gast $name ($benutzer) $([ "$grund" = abgelaufen ] && echo "abgelaufen und gelöscht" || echo gelöscht)"
     local was="gelöscht"; [ "$grund" = abgelaufen ] && was="ist abgelaufen und wurde gelöscht"
@@ -275,9 +301,55 @@ gast_anmeldung_pruefen() {
             "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE"
     ) 9>"$LOCK"
     gaeste_melden
+    [ "$(jq -r '.modus // "einmalig"' <<<"$eintrag")" = dauerhaft ] || einmal_loeschen "$benutzer"
     logbuch "Gast $(jq -r .name <<<"$eintrag") hat sich zum ersten Mal angemeldet"
     push "Dateien: Gast $(jq -r .name <<<"$eintrag") meldet sich an" "$(jq -r .name <<<"$eintrag") hat sich zum ersten Mal im Datei-Manager angemeldet."
     ha_post events/dateien_gast_erste_anmeldung "$(jq -n --arg b "$benutzer" '{benutzer: $b}')"
+}
+
+# gast_passwort: Passwort eines Gastes neu vergeben. modus „einmalig“ = Zufallspasswort, muss beim Login geändert werden (wird im Dashboard angezeigt);
+# modus „festlegen“ = eigenes Passwort (mind. 12 Zeichen), gilt dauerhaft, wird nur per Push bestätigt.
+gast_passwort() {
+    local cmd=$1 benutzer modus pw eintrag name tok code rp
+    benutzer=$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")
+    eintrag=$(jq -c --arg b "$benutzer" 'first(.[] | select(.benutzer == $b)) // empty' "$GAESTE")
+    [ -n "$eintrag" ] || { push "Dateien: Passwort nicht geändert" "Den Gast „$benutzer“ gibt es nicht."; return; }
+    name=$(jq -r .name <<<"$eintrag")
+    modus=$(jq -r '.modus // "einmalig"' <<<"$cmd")
+    if [ "$modus" = festlegen ]; then
+        pw=$(jq -r '.passwort // ""' <<<"$cmd")
+        if [ "${#pw}" -lt 12 ]; then push "Dateien: Passwort nicht geändert" "Das Passwort für $name muss mindestens 12 Zeichen haben."; return; fi
+        rp=false
+    else
+        modus=einmalig; pw=$(zufallspasswort); rp=true
+    fi
+    tok=$(admin_token)
+    code=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$benutzer")" "$(jq -n --arg u "$benutzer" --arg p "$pw" --argjson rp "$rp" \
+        '{which: ["password", "requirePasswordChange"], data: {username: $u, password: $p, requirePasswordChange: $rp}}')")
+    if [ "$code" != 200 ] && [ "$code" != 204 ]; then
+        echo "[dateien] Passwort für „$benutzer“ ändern fehlgeschlagen (HTTP $code)."
+        push "Dateien: Passwort nicht geändert" "Der Datei-Manager hat die Änderung für $name abgelehnt (Fehler $code)."; pw=""; return
+    fi
+    (
+        flock 9
+        jq --arg b "$benutzer" --arg m "$([ "$modus" = einmalig ] && echo einmalig || echo dauerhaft)" \
+           'map(if .benutzer == $b then .modus = $m | .erste_anmeldung = (if $m == "einmalig" then null else .erste_anmeldung end) else . end)' \
+           "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE"
+    ) 9>"$LOCK"
+    if [ "$modus" = einmalig ]; then
+        einmal_speichern "$benutzer" "$pw"
+        push "Dateien: Neues Einmal-Passwort für $name" "Benutzer: $benutzer
+Einmal-Passwort: $pw
+(muss beim ersten Login geändert werden)
+$LINK"
+    else
+        einmal_loeschen "$benutzer"
+        push "Dateien: Passwort für $name gesetzt" "Das Passwort für $benutzer wurde von dir festgelegt und gilt dauerhaft."
+    fi
+    gaeste_melden
+    echo "[dateien] Passwort für „$benutzer“ neu vergeben ($modus)."
+    logbuch "Passwort von Gast $name ($benutzer) neu vergeben ($modus)"
+    pw=""
 }
 
 befehl_ausfuehren() {
@@ -286,6 +358,7 @@ befehl_ausfuehren() {
     aktion=$(jq -r '.aktion // ""' <<<"$cmd")
     case "$aktion" in
         gast_anlegen)  gast_anlegen "$cmd" ;;
+        gast_passwort) gast_passwort "$cmd" ;;
         gast_loeschen) gast_entfernen "$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")" geloescht ;;
         ordner)        ordner_melden; gaeste_melden ;;
         melden)        alles_melden ;;
