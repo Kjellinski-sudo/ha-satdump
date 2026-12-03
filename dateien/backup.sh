@@ -106,6 +106,7 @@ backup_schluessel() {
     [ -n "$SECURIPI_HOST" ] || return 0
     [ -f "$BKEY" ] || { ssh-keygen -q -t ed25519 -N "" -C "dateien-addon-backup" -f "$BKEY" && chmod 600 "$BKEY"; }
     echo "[dateien] Backup-Schlüssel (öffentlich): $(cat "$BKEY.pub")"
+    ha_post states/sensor.dateien_backup_schluessel "$(jq -n --arg k "$(cat "$BKEY.pub")" '{state: "bereit", attributes: {friendly_name: "Dateien: Backup-Schlüssel (öffentlich)", icon: "mdi:key", oeffentlich: $k}}')"
 }
 
 backup_schleife() {
