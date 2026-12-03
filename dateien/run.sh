@@ -15,6 +15,8 @@ USER_NAME=$(jq -r '.username' "$OPT")
 USER_PW=$(jq -r '.password' "$OPT")
 PUSH_DIENST=$(jq -r '.push_dienst // "mobile_app_kjells_apfel"' "$OPT")
 # Zufallspasswörter per Push erst, wenn HA Dienstaufrufe nicht mehr in der Datenbank speichert
+# Eigener Name für öffentliche Freigabelinks (leer = Links zeigen auf dateien.kjellh.de, das nur für Gäste mit Cloudflare-Anmeldung geht)
+TEILEN_HOST=$(jq -r '.teilen_host // ""' "$OPT")
 PW_PUSH=$(jq -r '.passwort_per_push // false' "$OPT")
 
 if [ -z "$USER_NAME" ] || [ "${#USER_PW}" -lt 12 ]; then
@@ -137,7 +139,7 @@ http:
   port: 8081
   listen: "127.0.0.1"
   baseURL: "/"
-  externalUrl: "https://dateien.kjellh.de"
+  externalUrl: "https://${TEILEN_HOST:-dateien.kjellh.de}"
   trustProxyHeaders: true
 EOF
 umask 022
