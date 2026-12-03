@@ -519,8 +519,8 @@ $LINK"
 diag_lauf() {   # TEMPORÄR: Quota-Test an einem Gast, Ergebnis in sensor.dateien_debug
     local cmd=$1 tok b g1 g2 c1 c2
     b=$(jq -r '.benutzer' <<<"$cmd"); tok=$(admin_token)
-    c1=$(fb_api "$tok" GET "/api/users?username=$(uri "$b")"); g1=$(head -c 1500 /tmp/fb_api.out)
-    c2=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$b")" "$(jq -nc --arg u "$b" --argjson body "$(jq -c '.body' <<<"$cmd")" '{which: ["scopes"], data: {username: $u, scopes: $body}}')"); g2=$(head -c 800 /tmp/fb_api.out)
+    c1=$(fb_api "$tok" GET "/api/users?username=$(uri "$b")"); g1=$(head -c 1500 /tmp/fb_api.out | tr -cd '[:print:]')
+    c2=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$b")" "$(jq -nc --arg u "$b" --argjson body "$(jq -c '.body' <<<"$cmd")" '{which: ["scopes"], data: {username: $u, scopes: $body}}')"); g2=$(head -c 800 /tmp/fb_api.out | tr -cd '[:print:]')
     ha_post states/sensor.dateien_debug "$(jq -n --arg a "$c1 $g1" --arg b "$c2 $g2" '{state: "diag", attributes: {pfade: $a, modelle: $b}}')"
 }
 
