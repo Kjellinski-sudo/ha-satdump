@@ -516,6 +516,14 @@ $LINK"
     pw=""
 }
 
+diag_lauf() {   # TEMPORÄR: Quota-Test an einem Gast, Ergebnis in sensor.dateien_debug
+    local cmd=$1 tok b g1 g2 c1 c2
+    b=$(jq -r '.benutzer' <<<"$cmd"); tok=$(admin_token)
+    c1=$(fb_api "$tok" GET "/api/users?username=$(uri "$b")"); g1=$(head -c 1500 /tmp/fb_api.out)
+    c2=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$b")" "$(jq -nc --arg u "$b" --argjson body "$(jq -c '.body' <<<"$cmd")" '{which: ["scopes"], data: {username: $u, scopes: $body}}')"); g2=$(head -c 800 /tmp/fb_api.out)
+    ha_post states/sensor.dateien_debug "$(jq -n --arg a "$c1 $g1" --arg b "$c2 $g2" '{state: "diag", attributes: {pfade: $a, modelle: $b}}')"
+}
+
 befehl_ausfuehren() {
     local cmd=$1 aktion
     jq -e . >/dev/null 2>&1 <<<"$cmd" || { echo "[dateien] Unbekannte Eingabe ignoriert."; return; }
@@ -527,6 +535,7 @@ befehl_ausfuehren() {
         gast_loeschen) gast_entfernen "$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")" geloescht ;;
         ordner)        ordner_melden; gaeste_melden ;;
         backup_jetzt)  backup_jetzt ;;
+        diag)          diag_lauf "$cmd" ;;   # TEMPORÄR
         melden)        alles_melden ;;
         wochenbericht) wochenbericht_ablegen "$cmd" ;;
         alarm_archiv)  alarm_archiv "$cmd" ;;
