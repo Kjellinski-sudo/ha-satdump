@@ -151,6 +151,7 @@ ha_post() {
 }
 . /gaeste.sh
 . /aktivitaet.sh
+. /backup.sh
 
 # Alle Werte an Home Assistant (alle 5 Min. und auf Zuruf, z. B. nach einem HA-Neustart)
 # Steckt der Stick noch und ist lesbar? (Gerät vorhanden, eingebunden, Verzeichnis lesbar)
@@ -177,6 +178,7 @@ alles_melden() {
                 state: (($u * 1000 / $t | floor) / 10),
                 attributes: {unit_of_measurement: "%", friendly_name: $n, icon: "mdi:usb-flash-drive",
                     belegt_gb: (($u / 1e8 | floor) / 10), frei_gb: (($a / 1e8 | floor) / 10), gesamt_gb: (($t / 1e8 | floor) / 10)}}')"
+            speicher_warnen "$titel" "$used" "$total" "$avail"
         fi
     done < <(jq -r '.[] | [.pfad, .sensor, .titel] | @tsv' "$QUELLEN")
     ordner_melden
@@ -212,6 +214,10 @@ logbuch_schleife() {
 }
 logbuch_schleife &
 LOG_PID=$!
+
+# Automatische Backups (Home Assistant + SecuriPi) auf die Zentrale
+backup_schleife &
+BK_PID=$!
 
 # Quantum schreibt jede Anfrage als Zeile: METHODE | STATUS | IP | BENUTZER | DAUER | "PFAD"
 benutzer_aus() {
@@ -253,4 +259,4 @@ while kill -0 "$FB_PID" 2>/dev/null; do
     fi
 done
 wait "$FB_PID"
-kill "$BEL_PID" "$LOG_PID" 2>/dev/null
+kill "$BEL_PID" "$LOG_PID" "$BK_PID" 2>/dev/null

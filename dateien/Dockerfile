@@ -9,7 +9,7 @@ ARG FBQ_SHA_AMD64=5710dc6f51d77f1db884eace44f6952286c49f2ce40b6a59af37e0dc7c4a8b
 ENV DATEIEN_QUANTUM_VERSION=${FBQ_VERSION}
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl jq mount util-linux librsvg2-bin sqlite3 nginx python3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl jq mount util-linux librsvg2-bin sqlite3 nginx python3 openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && case "${BUILD_ARCH}" in \
          aarch64) FBQ_ARCH=arm64; FBQ_SHA="${FBQ_SHA_ARM64}" ;; \
@@ -30,7 +30,7 @@ COPY nginx.conf /etc/dateien-nginx.conf
 COPY papierkorb_weiche.py papierkorb.js /opt/dateien/
 RUN nginx -t -c /etc/dateien-nginx.conf && python3 -m py_compile /opt/dateien/papierkorb_weiche.py
 
-COPY run.sh gaeste.sh aktivitaet.sh /
-RUN chmod +x /run.sh /gaeste.sh /aktivitaet.sh
+COPY run.sh gaeste.sh aktivitaet.sh backup.sh /
+RUN chmod +x /run.sh /gaeste.sh /aktivitaet.sh /backup.sh
 
 CMD ["/run.sh"]

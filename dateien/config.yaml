@@ -1,5 +1,5 @@
 name: Dateien (FileBrowser Quantum)
-version: "0.11.0"
+version: "0.12.0"
 slug: dateien
 description: Datei-Manager nur für die USB-Sticks (FileBrowser Quantum, Neon-Design). Kein Zugriff auf Home Assistant, erreichbar über den Cloudflare-Tunnel (dateien.kjellh.de).
 url: https://github.com/Kjellinski-sudo/ha-satdump
@@ -25,7 +25,13 @@ devices:
   - /dev/sda1
   - /dev/sdb1
   - /dev/sdc1
+# Home-Assistant-Backups lesen (nur lesen), um sie auf die Zentrale zu kopieren (v0.12.0)
+map:
+  - backup:ro
 options:
+  securipi_host: ""
+  securipi_user: securipi
+  backup_behalten: 3
   stick_label: ESD-USB
   stick2_label: ""
   username: ""
@@ -33,6 +39,9 @@ options:
   push_dienst: mobile_app_kjells_apfel
   passwort_per_push: false
 schema:
+  securipi_host: str?
+  securipi_user: str?
+  backup_behalten: int(1,10)?
   stick_label: str
   stick2_label: str?
   username: str

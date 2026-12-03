@@ -506,6 +506,7 @@ befehl_ausfuehren() {
         gast_aendern)  gast_aendern "$cmd" ;;
         gast_loeschen) gast_entfernen "$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")" geloescht ;;
         ordner)        ordner_melden; gaeste_melden ;;
+        backup_jetzt)  backup_jetzt ;;
         melden)        alles_melden ;;
         wochenbericht) wochenbericht_ablegen "$cmd" ;;
         alarm_archiv)  alarm_archiv "$cmd" ;;
