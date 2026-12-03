@@ -61,10 +61,10 @@ fi
 
 # Quellen für Weiche, Papierkorb und Belegung
 jq -n --arg m1 "$MNT" --arg m2 "$MNT2" --argjson zwei "$STICK2" '[
-    {name: "Stick", pfad: $m1, sensor: "sensor.dateien_stick_belegt", titel: "Stick",
+    {name: "Zentrale", pfad: $m1, sensor: "sensor.dateien_stick_belegt", titel: "Zentrale",
      herkunft: "/data/papierkorb_herkunft.json", korbliste: "/data/papierkorb.json", korbsensor: "sensor.dateien_papierkorb"}
   ] + (if $zwei then [
-    {name: "Stick 2", pfad: $m2, sensor: "sensor.dateien_stick2_belegt", titel: "Stick 2",
+    {name: "Speicher", pfad: $m2, sensor: "sensor.dateien_stick2_belegt", titel: "Speicher",
      herkunft: "/data/papierkorb_herkunft_stick2.json", korbliste: "/data/papierkorb_stick2.json", korbsensor: "sensor.dateien_papierkorb_stick2"}
   ] else [] end)' > "$QUELLEN"
 
@@ -94,10 +94,10 @@ server:
       noColors: true
   sources:
     - path: "$MNT"
-      name: "Stick"
+      name: "Zentrale"
       config:
         defaultEnabled: true
-$(if [ "$STICK2" = true ]; then printf '    - path: "%s"\n      name: "Stick 2"\n      config:\n        defaultEnabled: true\n' "$MNT2"; fi)
+$(if [ "$STICK2" = true ]; then printf '    - path: "%s"\n      name: "Speicher"\n      config:\n        defaultEnabled: true\n' "$MNT2"; fi)
   cacheDir: "/tmp/fbq-cache"
   cacheDirCleanup: true
   database:
@@ -163,8 +163,8 @@ sticks_melden() {
     local ok1=off ok2=off
     stick_ok "$DEV1" "$MNT" && ok1=on
     if [ "$STICK2" = true ]; then stick_ok "$DEV2" "$MNT2" && ok2=on; fi
-    ha_post states/binary_sensor.dateien_stick_ok "$(jq -n --arg s "$ok1" --arg l "$LABEL" '{state: $s, attributes: {friendly_name: "Dateien: Stick eingesteckt", device_class: "plug", icon: "mdi:usb-flash-drive", name_auf_stick: $l}}')"
-    ha_post states/binary_sensor.dateien_stick2_ok "$(jq -n --arg s "$ok2" --argjson z "$STICK2" '{state: $s, attributes: {friendly_name: "Dateien: Stick 2 eingesteckt", device_class: "plug", icon: "mdi:usb-flash-drive", beim_start_gefunden: $z}}')"
+    ha_post states/binary_sensor.dateien_stick_ok "$(jq -n --arg s "$ok1" --arg l "$LABEL" '{state: $s, attributes: {friendly_name: "Dateien: Zentrale eingesteckt", device_class: "plug", icon: "mdi:usb-flash-drive", name_auf_stick: $l}}')"
+    ha_post states/binary_sensor.dateien_stick2_ok "$(jq -n --arg s "$ok2" --argjson z "$STICK2" '{state: $s, attributes: {friendly_name: "Dateien: Speicher eingesteckt", device_class: "plug", icon: "mdi:usb-flash-drive", beim_start_gefunden: $z}}')"
 }
 
 alles_melden() {

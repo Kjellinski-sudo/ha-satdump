@@ -2,7 +2,7 @@
 // Wird von nginx in jede Seite eingebunden; spricht nur mit /dateien-api/ (gleiche Adresse, eigene Anmeldung).
 (function () {
   "use strict";
-  // /files/<Quelle>/Papierkorb – Quelle ist „Stick“ oder „Stick 2“
+  // /files/<Quelle>/Papierkorb – Quelle ist „Zentrale“ oder „Speicher“
   function korbQuelle() {
     var m = decodeURIComponent(location.pathname).replace(/\/+$/, "").match(/^\/files\/([^\/]+)\/Papierkorb$/);
     return m ? m[1] : null;

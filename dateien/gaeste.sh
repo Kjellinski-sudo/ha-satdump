@@ -49,13 +49,13 @@ push() {
         '{title: $t, message: $m, data: {tag: $tag, url: "https://dateien.kjellh.de"}}')"
 }
 
-# Ordner der obersten Ebene beider Sticks; die vom zweiten Stick mit „Stick 2/“ davor
+# Ordner der obersten Ebene beider Sticks; die vom zweiten Stick mit „Speicher/“ davor
 ordner_melden() {
     local liste liste2='[]' zwei=false
     liste=$(find "$MNT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name 'System Volume Information' ! -name 'Papierkorb' -printf '%f\n' 2>/dev/null | sort | jq -R . | jq -s .)
     if mountpoint -q "$MNT2" 2>/dev/null; then
         zwei=true
-        liste2=$(find "$MNT2" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name 'System Volume Information' ! -name 'Papierkorb' -printf 'Stick 2/%f\n' 2>/dev/null | sort | jq -R . | jq -s .)
+        liste2=$(find "$MNT2" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name 'System Volume Information' ! -name 'Papierkorb' -printf 'Speicher/%f\n' 2>/dev/null | sort | jq -R . | jq -s .)
     fi
     ha_post states/sensor.dateien_ordner "$(jq -n --argjson o "$liste" --argjson o2 "$liste2" --argjson z "$zwei" '{state: (($o + $o2)|length),
         attributes: {ordner: ($o + $o2), stick2: $z, friendly_name: "Dateien: Ordner auf den Sticks", icon: "mdi:folder-multiple"}}')"
@@ -84,17 +84,17 @@ gast_anlegen() {
         push "Dateien: Gast nicht angelegt" "Den Benutzer „$benutzer“ gibt es schon. Bitte einen anderen Namen wählen oder den alten Gast zuerst löschen."; return
     fi
 
-    # Zugriff planen: Liste aus „Fotos“, „Stick 2/Bilder“, __neu__/__neu2__ (neuer Gast-Ordner), __alles__/__alles2__ (ganzer Stick).
+    # Zugriff planen: Liste aus „Fotos“, „Speicher/Bilder“, __neu__/__neu2__ (neuer Gast-Ordner), __alles__/__alles2__ (ganzer Stick).
     # Ergebnis je Speicher: {quelle, alles, ordner: [...]}
     local liste plan='[]' eintrag q o wurzel anzeige perms
     liste=$(jq -c 'if (.ordner | type) == "array" then .ordner elif (.ordner // "") == "" then ["__alles__"] else [.ordner] end' <<<"$cmd")
     [ "$(jq 'length' <<<"$liste")" -gt 0 ] || liste='["__neu__"]'
     while IFS= read -r eintrag; do
-        q="Stick"; wurzel="$MNT"; o="$eintrag"
+        q="Zentrale"; wurzel="$MNT"; o="$eintrag"
         case "$o" in
-            "Stick 2/"*|__neu2__|__alles2__)
-                if ! mountpoint -q "$MNT2" 2>/dev/null; then push "Dateien: Gast nicht angelegt" "Stick 2 ist gerade nicht eingesteckt."; return; fi
-                q="Stick 2"; wurzel="$MNT2"; o=${o#Stick 2/}
+            "Speicher/"*|__neu2__|__alles2__)
+                if ! mountpoint -q "$MNT2" 2>/dev/null; then push "Dateien: Gast nicht angelegt" "Der Speicher ist gerade nicht eingesteckt."; return; fi
+                q="Speicher"; wurzel="$MNT2"; o=${o#Speicher/}
                 case "$o" in __neu2__) o=__neu__ ;; __alles2__) o=__alles__ ;; esac ;;
         esac
         case "$o" in
@@ -116,9 +116,9 @@ gast_anlegen() {
     if [ "$recht" = briefkasten ] && [ "$(jq '[.[] | if .alles then 1 else (.ordner | length) end] | add' <<<"$plan")" -gt 1 ]; then
         push "Dateien: Gast nicht angelegt" "Ein Briefkasten-Gast kann nur einen Ordner bekommen. Bitte genau einen auswählen."; return
     fi
-    # Anzeige: „Fotos, Stick 2/Bilder“ bzw. „Ganzer Stick“
-    anzeige=$(jq -r '[.[] | . as $e | if .alles then "Ganzer " + .quelle
-        else (.ordner[] | if $e.quelle == "Stick" then . else $e.quelle + "/" + . end) end] | join(", ")' <<<"$plan")
+    # Anzeige: „Fotos, Speicher/Bilder“ bzw. „Alles in Zentrale“
+    anzeige=$(jq -r '[.[] | . as $e | if .alles then "Alles in " + .quelle
+        else (.ordner[] | if $e.quelle == "Zentrale" then . else $e.quelle + "/" + . end) end] | join(", ")' <<<"$plan")
     case "$recht" in
         laden|hochladen) recht=laden
                      perms='{"view":true,"download":true,"modify":false,"delete":false,"create":true,"configured":true}' ;;
@@ -293,14 +293,14 @@ befehl_ausfuehren() {
         alarm_archiv)  alarm_archiv "$cmd" ;;
         extern)        extern_pruefen ;;
         statistik)     statistik "$cmd" ;;
-        wiederherstellen) wiederherstellen "$(jq -r '.quelle // "Stick"' <<<"$cmd")" "$(jq -r '.name // ""' <<<"$cmd")" ;;
+        wiederherstellen) wiederherstellen "$(jq -r '.quelle // "Zentrale"' <<<"$cmd")" "$(jq -r '.name // ""' <<<"$cmd")" ;;
         *) echo "[dateien] Unbekannte Aktion ignoriert." ;;
     esac
 }
 
 # Papierkorb: Eintrag an seinen alten Platz zurück – dieselbe Weiche wie der Menüpunkt im Datei-Manager
 wiederherstellen() {
-    local quelle=${1:-Stick} name=$2 tok antwort
+    local quelle=${1:-Zentrale} name=$2 tok antwort
     case "$name" in ""|*/*|.|..) push "Dateien: nicht wiederhergestellt" "Ungültiger Name."; return ;; esac
     tok=$(admin_token)
     antwort=$(curl -s -m 60 -X POST http://127.0.0.1:8082/dateien-api/wiederherstellen -H "Authorization: Bearer $tok" \

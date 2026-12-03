@@ -2,7 +2,7 @@
 """Papierkorb-Weiche: nginx schickt nur die Lösch-Anfragen des Datei-Managers hierher.
 
 Statt endgültig zu löschen, wird mit den Rechten des angemeldeten Benutzers in den Ordner
-/Papierkorb derselben Quelle (Stick bzw. Stick 2) verschoben (Quantum: PATCH /api/resources, action "move").
+/Papierkorb derselben Quelle (Zentrale bzw. Speicher) verschoben (Quantum: PATCH /api/resources, action "move").
 Was schon im Papierkorb liegt, wird wirklich gelöscht (Anfrage geht unverändert an Quantum).
 Schlägt das Verschieben fehl, wird NICHT gelöscht, der Eintrag kommt als "failed" zurück.
 Außerdem: POST /dateien-api/wiederherstellen legt Einträge an ihren alten Platz zurück.
@@ -38,7 +38,7 @@ def quellen_laden():
         with open(os.environ.get("DATEIEN_QUELLEN", "/tmp/quellen.json"), encoding="utf-8") as f:
             return {q["name"]: q for q in json.load(f)}
     except (OSError, ValueError, KeyError, TypeError):
-        return {"Stick": {"name": "Stick", "pfad": os.environ.get("DATEIEN_STICK", "/mnt/stick"),
+        return {"Zentrale": {"name": "Zentrale", "pfad": os.environ.get("DATEIEN_STICK", "/mnt/stick"),
                           "herkunft": os.environ.get("DATEIEN_HERKUNFT", "/data/papierkorb_herkunft.json")}}
 
 
@@ -203,7 +203,7 @@ class Weiche(BaseHTTPRequestHandler):
         try:
             daten = json.loads(self.rfile.read(laenge) if laenge else b"{}")
             namen = daten.get("namen") or []
-            source = daten.get("quelle") or "Stick"
+            source = daten.get("quelle") or "Zentrale"
             assert isinstance(namen, list) and len(namen) <= 200 and isinstance(source, str)
         except (ValueError, AssertionError, AttributeError):
             return self._senden(400, {"status": 400, "message": "ungültige Anfrage"})
