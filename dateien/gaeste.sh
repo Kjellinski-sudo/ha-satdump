@@ -87,15 +87,98 @@ ordner_melden() {
 gaeste_melden() {
     ha_post states/sensor.dateien_gaeste "$(jq '{state: length, attributes: {
         friendly_name: "Dateien: Gäste", icon: "mdi:account-multiple",
-        gaeste: [ .[] | {name, benutzer, recht, ordner, email,
+        gaeste: [ .[] | {name, benutzer, recht, ordner, email, zugriff: (.zugriff // []),
                   bis: (if .bis > 0 then (.bis | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
                   erste_anmeldung: (if .erste_anmeldung then (.erste_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
                   letzte_anmeldung: (if .letzte_anmeldung then (.letzte_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end), modus: (.modus // "einmalig")} ]}}' "$GAESTE")"
     passwoerter_melden
 }
 
+# Recht normalisieren und in Quantum-Rechte übersetzen
+recht_pruefen() {
+    case "$1" in
+        laden|hochladen) echo laden ;;
+        alles|briefkasten) echo "$1" ;;
+        *) echo ansehen ;;
+    esac
+}
+perms_fuer() {
+    case "$1" in
+        laden)       echo '{"view":true,"download":true,"modify":false,"delete":false,"create":true,"configured":true}' ;;
+        alles)       echo '{"view":true,"download":true,"modify":true,"delete":true,"create":true,"configured":true}' ;;
+        briefkasten) echo '{"view":false,"download":false,"modify":false,"delete":false,"create":true,"configured":true}' ;;
+        *)           echo '{"view":true,"download":false,"modify":false,"delete":false,"create":false,"configured":true}' ;;
+    esac
+}
+
+# Zugriff planen: Liste aus „Fotos“, „Speicher/Bilder“, __neu__/__neu2__ (neuer Gast-Ordner), __alles__/__alles2__ (ganzer Stick).
+# Setzt PLAN = [{quelle, alles, ordner: [...]}] und ANZEIGE. Bei Fehler: Push mit dem Titel $4 und Rückgabe 1.
+plan_bauen() {   # CMD NAME RECHT TITEL
+    local cmd=$1 name=$2 recht=$3 titel=$4 liste eintrag q o wurzel
+    PLAN='[]'; ANZEIGE=""
+    liste=$(jq -c 'if (.ordner | type) == "array" then .ordner elif (.ordner // "") == "" then ["__alles__"] else [.ordner] end' <<<"$cmd")
+    [ "$(jq 'length' <<<"$liste")" -gt 0 ] || liste='["__neu__"]'
+    while IFS= read -r eintrag; do
+        q="Zentrale"; wurzel="$MNT"; o="$eintrag"
+        case "$o" in
+            "Speicher/"*|__neu2__|__alles2__)
+                if ! mountpoint -q "$MNT2" 2>/dev/null; then push "$titel" "Der Speicher ist gerade nicht eingesteckt."; return 1; fi
+                q="Speicher"; wurzel="$MNT2"; o=${o#Speicher/}
+                case "$o" in __neu2__) o=__neu__ ;; __alles2__) o=__alles__ ;; esac ;;
+        esac
+        case "$o" in
+            __alles__|""|/)
+                PLAN=$(jq --arg q "$q" 'if any(.[]; .quelle == $q) then map(if .quelle == $q then .alles = true else . end)
+                    else . + [{quelle: $q, alles: true, ordner: []}] end' <<<"$PLAN")
+                continue ;;
+            __neu__) o=$(printf 'Gast-%s' "$name" | tr -d '/\\' | head -c 60); mkdir -p "$wurzel/$o" ;;
+            *) if [[ "$o" == */* || "$o" == .* || "$o" == Papierkorb || ! -d "$wurzel/$o" ]]; then
+                   push "$titel" "Der Ordner „$o“ wurde auf $q nicht gefunden."; return 1
+               fi ;;
+        esac
+        PLAN=$(jq --arg q "$q" --arg o "$o" 'if any(.[]; .quelle == $q) then map(if .quelle == $q then .ordner = (.ordner + [$o] | unique) else . end)
+            else . + [{quelle: $q, alles: false, ordner: [$o]}] end' <<<"$PLAN")
+    done < <(jq -r '.[]' <<<"$liste")
+    # Ganzer Stick schlägt einzelne Ordner auf demselben Stick
+    PLAN=$(jq 'map(if .alles then .ordner = [] else . end)' <<<"$PLAN")
+    # Briefkasten sieht keine Ordner, kann also nur in genau einen Ordner (bzw. einen ganzen Stick) einwerfen
+    if [ "$recht" = briefkasten ] && [ "$(jq '[.[] | if .alles then 1 else (.ordner | length) end] | add' <<<"$PLAN")" -gt 1 ]; then
+        push "$titel" "Ein Briefkasten-Gast kann nur einen Ordner bekommen. Bitte genau einen auswählen."; return 1
+    fi
+    # Anzeige: „Fotos, Speicher/Bilder“ bzw. „Alles in Zentrale“
+    ANZEIGE=$(jq -r '[.[] | . as $e | if .alles then "Alles in " + .quelle
+        else (.ordner[] | if $e.quelle == "Zentrale" then . else $e.quelle + "/" + . end) end] | join(", ")' <<<"$PLAN")
+}
+
+# Rechte und Ordner eines Gastes setzen und gegenprüfen. Rückgabe 0 = genau wie geplant, sonst 1.
+rechte_anwenden() {   # TOK BENUTZER PLAN PERMS [EXTRA-JSON für weitere Benutzerfelder]
+    local tok=$1 benutzer=$2 plan=$3 perms=$4 extra=${5:-'{}'} scopes code q o
+    # Speicher: ganzer Stick bzw. ein Ordner -> Startordner; mehrere Ordner -> Start „/“ plus Zugriffsregeln
+    scopes=$(jq --argjson perm "$perms" 'map({name: .quelle, permissions: $perm,
+        scope: (if .alles then "/" elif (.ordner | length) == 1 then "/" + .ordner[0] else "/" end)})' <<<"$plan")
+    code=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$benutzer")" "$(jq -n --arg u "$benutzer" --argjson sc "$scopes" --argjson ex "$extra" \
+        '{which: (["scopes"] + ($ex | keys)), data: ({username: $u, scopes: $sc} + $ex)}')")
+    [ "$code" = 204 ] || [ "$code" = 200 ] || return 1
+    while IFS=$'\t' read -r q o; do
+        [ "$(regel_setzen "$tok" "$q" "$o" "$benutzer")" = 200 ] || return 1
+    done < <(jq -r '.[] | select((.alles | not) and (.ordner | length) > 1) | (.quelle as $q | ([$q, "/"], (.ordner[] | [$q, "/" + .])) | @tsv)' <<<"$plan")
+    # Gegenprobe: Speicher, Startordner, Rechte und Zugriffsregeln genau wie geplant
+    fb_api "$tok" GET "/api/users?username=$(uri "$benutzer")" >/dev/null
+    jq -e --argjson sc "$scopes" '([.scopes[] | {name, scope}] | sort_by(.name)) == ([$sc[] | {name, scope}] | sort_by(.name))
+        and (.permissions.admin | not) and (.permissions.share | not)
+        and all(.scopes[]; (.permissions | {view, download, modify, delete, create}) == ($sc[0].permissions | {view, download, modify, delete, create}))' \
+        /tmp/fb_api.out >/dev/null 2>&1 || return 1
+    while IFS= read -r q; do
+        fb_api "$tok" GET "/api/access?source=$(uri "$q")" >/dev/null
+        jq -e --arg b "$benutzer" --argjson e "$(jq --arg q "$q" '[.[] | select(.quelle == $q) | .ordner[]] | sort' <<<"$plan")" '
+            (to_entries | map(select(.value.allow.users | index($b))) | map(.key | ltrimstr("/") | rtrimstr("/")) | sort) == $e
+            and ((.["/"].deny.users // []) | index($b)) != null' /tmp/fb_api.out >/dev/null 2>&1 || return 1
+    done < <(jq -r '.[] | select((.alles | not) and (.ordner | length) > 1) | .quelle' <<<"$plan")
+    return 0
+}
+
 gast_anlegen() {
-    local cmd=$1 name benutzer tage ordner recht modus email scope perms pw tok code bis jetzt rp lp hinweis
+    local cmd=$1 name benutzer tage ordner recht modus email scope perms pw tok code bis jetzt rp lp hinweis plan anzeige
     name=$(jq -r '.name // ""' <<<"$cmd" | head -c 40)
     benutzer=$(benutzername "$name")
     tage=$(jq -r '.tage // 7' <<<"$cmd"); [[ "$tage" =~ ^[0-9]+$ ]] || tage=7
@@ -108,49 +191,9 @@ gast_anlegen() {
     if [ "$benutzer" = "$(benutzername "$USER_NAME")" ] || jq -e --arg b "$benutzer" 'any(.[]; .benutzer == $b)' "$GAESTE" >/dev/null; then
         push "Dateien: Gast nicht angelegt" "Den Benutzer „$benutzer“ gibt es schon. Bitte einen anderen Namen wählen oder den alten Gast zuerst löschen."; return
     fi
-
-    # Zugriff planen: Liste aus „Fotos“, „Speicher/Bilder“, __neu__/__neu2__ (neuer Gast-Ordner), __alles__/__alles2__ (ganzer Stick).
-    # Ergebnis je Speicher: {quelle, alles, ordner: [...]}
-    local liste plan='[]' eintrag q o wurzel anzeige perms
-    liste=$(jq -c 'if (.ordner | type) == "array" then .ordner elif (.ordner // "") == "" then ["__alles__"] else [.ordner] end' <<<"$cmd")
-    [ "$(jq 'length' <<<"$liste")" -gt 0 ] || liste='["__neu__"]'
-    while IFS= read -r eintrag; do
-        q="Zentrale"; wurzel="$MNT"; o="$eintrag"
-        case "$o" in
-            "Speicher/"*|__neu2__|__alles2__)
-                if ! mountpoint -q "$MNT2" 2>/dev/null; then push "Dateien: Gast nicht angelegt" "Der Speicher ist gerade nicht eingesteckt."; return; fi
-                q="Speicher"; wurzel="$MNT2"; o=${o#Speicher/}
-                case "$o" in __neu2__) o=__neu__ ;; __alles2__) o=__alles__ ;; esac ;;
-        esac
-        case "$o" in
-            __alles__|""|/)
-                plan=$(jq --arg q "$q" 'if any(.[]; .quelle == $q) then map(if .quelle == $q then .alles = true else . end)
-                    else . + [{quelle: $q, alles: true, ordner: []}] end' <<<"$plan")
-                continue ;;
-            __neu__) o=$(printf 'Gast-%s' "$name" | tr -d '/\\' | head -c 60); mkdir -p "$wurzel/$o" ;;
-            *) if [[ "$o" == */* || "$o" == .* || "$o" == Papierkorb || ! -d "$wurzel/$o" ]]; then
-                   push "Dateien: Gast nicht angelegt" "Der Ordner „$o“ wurde auf $q nicht gefunden."; return
-               fi ;;
-        esac
-        plan=$(jq --arg q "$q" --arg o "$o" 'if any(.[]; .quelle == $q) then map(if .quelle == $q then .ordner = (.ordner + [$o] | unique) else . end)
-            else . + [{quelle: $q, alles: false, ordner: [$o]}] end' <<<"$plan")
-    done < <(jq -r '.[]' <<<"$liste")
-    # Ganzer Stick schlägt einzelne Ordner auf demselben Stick
-    plan=$(jq 'map(if .alles then .ordner = [] else . end)' <<<"$plan")
-    # Briefkasten sieht keine Ordner, kann also nur in genau einen Ordner (bzw. einen ganzen Stick) einwerfen
-    if [ "$recht" = briefkasten ] && [ "$(jq '[.[] | if .alles then 1 else (.ordner | length) end] | add' <<<"$plan")" -gt 1 ]; then
-        push "Dateien: Gast nicht angelegt" "Ein Briefkasten-Gast kann nur einen Ordner bekommen. Bitte genau einen auswählen."; return
-    fi
-    # Anzeige: „Fotos, Speicher/Bilder“ bzw. „Alles in Zentrale“
-    anzeige=$(jq -r '[.[] | . as $e | if .alles then "Alles in " + .quelle
-        else (.ordner[] | if $e.quelle == "Zentrale" then . else $e.quelle + "/" + . end) end] | join(", ")' <<<"$plan")
-    case "$recht" in
-        laden|hochladen) recht=laden
-                     perms='{"view":true,"download":true,"modify":false,"delete":false,"create":true,"configured":true}' ;;
-        alles)       perms='{"view":true,"download":true,"modify":true,"delete":true,"create":true,"configured":true}' ;;
-        briefkasten) perms='{"view":false,"download":false,"modify":false,"delete":false,"create":true,"configured":true}' ;;
-        *) recht=ansehen; perms='{"view":true,"download":false,"modify":false,"delete":false,"create":false,"configured":true}' ;;
-    esac
+    plan_bauen "$cmd" "$name" "$recht" "Dateien: Gast nicht angelegt" || return
+    plan=$PLAN; anzeige=$ANZEIGE
+    recht=$(recht_pruefen "$recht"); perms=$(perms_fuer "$recht")
     case "$modus" in
         dauerhaft) rp=false; lp=true ;;
         selbst)    rp=false; lp=false ;;
@@ -168,42 +211,13 @@ gast_anlegen() {
         echo "[dateien] Gast anlegen fehlgeschlagen (HTTP $code)."
         push "Dateien: Gast nicht angelegt" "Der Datei-Manager hat das Anlegen abgelehnt (Fehler $code)."; return
     fi
-    # Speicher: ganzer Stick bzw. ein Ordner -> Startordner; mehrere Ordner -> Start „/“ plus Zugriffsregeln
-    local scopes
-    scopes=$(jq --argjson perm "$perms" 'map({name: .quelle, permissions: $perm,
-        scope: (if .alles then "/" elif (.ordner | length) == 1 then "/" + .ordner[0] else "/" end)})' <<<"$plan")
-    code=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$benutzer")" "$(jq -n --arg u "$benutzer" --argjson sc "$scopes" \
-        --argjson rp "$rp" --argjson lp "$lp" '{which: ["scopes","requirePasswordChange","lockPassword"],
-        data: {username: $u, requirePasswordChange: $rp, lockPassword: $lp, scopes: $sc}}')")
-    local ok=true
-    [ "$code" = 204 ] || [ "$code" = 200 ] || ok=false
-    if [ "$ok" = true ]; then
-        while IFS=$'\t' read -r q o; do
-            [ "$(regel_setzen "$tok" "$q" "$o" "$benutzer")" = 200 ] || ok=false
-        done < <(jq -r '.[] | select((.alles | not) and (.ordner | length) > 1) | (.quelle as $q | ([$q, "/"], (.ordner[] | [$q, "/" + .])) | @tsv)' <<<"$plan")
-    fi
-    # Gegenprobe: Speicher, Startordner, Rechte und Zugriffsregeln genau wie geplant – sonst Gast sofort wieder weg
-    if [ "$ok" = true ]; then
-        fb_api "$tok" GET "/api/users?username=$(uri "$benutzer")" >/dev/null
-        jq -e --argjson sc "$scopes" '([.scopes[] | {name, scope}] | sort_by(.name)) == ([$sc[] | {name, scope}] | sort_by(.name))
-            and (.permissions.admin | not) and (.permissions.share | not)
-            and all(.scopes[]; (.permissions | {view, download, modify, delete, create}) == ($sc[0].permissions | {view, download, modify, delete, create}))' \
-            /tmp/fb_api.out >/dev/null 2>&1 || ok=false
-    fi
-    if [ "$ok" = true ]; then
-        while IFS= read -r q; do
-            fb_api "$tok" GET "/api/access?source=$(uri "$q")" >/dev/null
-            jq -e --arg b "$benutzer" --argjson e "$(jq --arg q "$q" '[.[] | select(.quelle == $q) | .ordner[]] | sort' <<<"$plan")" '
-                (to_entries | map(select(.value.allow.users | index($b))) | map(.key | ltrimstr("/") | rtrimstr("/")) | sort) == $e
-                and ((.["/"].deny.users // []) | index($b)) != null' /tmp/fb_api.out >/dev/null 2>&1 || ok=false
-        done < <(jq -r '.[] | select((.alles | not) and (.ordner | length) > 1) | .quelle' <<<"$plan")
-    fi
-    if [ "$ok" != true ]; then
+    if ! rechte_anwenden "$tok" "$benutzer" "$plan" "$perms" "$(jq -n --argjson rp "$rp" --argjson lp "$lp" '{requirePasswordChange: $rp, lockPassword: $lp}')"; then
         regeln_entfernen "$tok" "$benutzer"
         fb_api "$tok" DELETE "/api/users?username=$(uri "$benutzer")" >/dev/null
-        echo "[dateien] Gast-Rechte ließen sich nicht sicher setzen (HTTP $code), Gast wieder entfernt."
+        echo "[dateien] Gast-Rechte ließen sich nicht sicher setzen, Gast wieder entfernt."
         push "Dateien: Gast nicht angelegt" "Die Rechte ließen sich nicht sicher auf die gewählten Ordner begrenzen. Der Gast wurde wieder entfernt."; return
     fi
+
 
     jetzt=$(date +%s)
     if [ "$tage" -gt 0 ]; then bis=$((jetzt + tage * 86400)); else bis=0; fi
@@ -252,6 +266,83 @@ $cf" ;;
     [ "$modus" != selbst ] && einmal_speichern "$benutzer" "$pw"
     pw=""
     ha_post events/dateien_gast_angelegt "$(jq -n --arg b "$benutzer" --arg r "$recht" --arg o "$anzeige" '{benutzer: $b, recht: $r, ordner: $o}')"
+}
+
+# gast_aendern: Rechte, Ordner, Zugangsdauer, E-Mail und Anzeigename eines bestehenden Gastes ändern (Passwort: gast_passwort).
+# Felder (alle außer benutzer optional, was fehlt bleibt wie es ist): name, email, recht, ordner [Liste], tage (ab jetzt; 0 = unbegrenzt)
+gast_aendern() {
+    local cmd=$1 titel="Dateien: Gast nicht geändert" benutzer eintrag name email recht tage bis jetzt plan anzeige perms tok
+    local alt_plan alt_recht alt_email alt_bis ordner_alt aenderung=false zugriff_neu=false
+    benutzer=$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")
+    eintrag=$(jq -c --arg b "$benutzer" 'first(.[] | select(.benutzer == $b)) // empty' "$GAESTE")
+    [ -n "$eintrag" ] || { push "$titel" "Den Gast „$benutzer“ gibt es nicht."; return; }
+    alt_plan=$(jq -c '.zugriff // null' <<<"$eintrag"); alt_recht=$(jq -r .recht <<<"$eintrag")
+    alt_email=$(jq -r '.email // ""' <<<"$eintrag"); alt_bis=$(jq -r '.bis // 0' <<<"$eintrag")
+    name=$(jq -r '.name // ""' <<<"$cmd" | head -c 40); [ -n "$name" ] || name=$(jq -r .name <<<"$eintrag")
+    if jq -e 'has("email")' >/dev/null <<<"$cmd"; then email=$(jq -r '.email // ""' <<<"$cmd" | head -c 100); else email=$alt_email; fi
+    recht=$(jq -r '.recht // ""' <<<"$cmd"); [ -n "$recht" ] && recht=$(recht_pruefen "$recht") || recht=$alt_recht
+    jetzt=$(date +%s)
+    tage=$(jq -r '.tage // ""' <<<"$cmd")
+    if [[ "$tage" =~ ^[0-9]+$ ]]; then
+        if [ "$tage" -gt 0 ]; then bis=$((jetzt + tage * 86400)); else bis=0; fi
+    else bis=$alt_bis; fi
+
+    # Ordner: nicht mitgeschickt = bisherige behalten
+    if jq -e '(.ordner | type) == "array" and (.ordner | length) == 0' >/dev/null <<<"$cmd"; then
+        push "$titel" "Bitte mindestens einen Ordner (oder einen ganzen Speicher) auswählen."; return
+    fi
+    if ! jq -e 'has("ordner")' >/dev/null <<<"$cmd"; then
+        [ "$alt_plan" != null ] || { push "$titel" "Die bisherigen Ordner von $name sind nicht gespeichert. Bitte Ordner neu auswählen."; return; }
+        ordner_alt=$(jq -c '[.[] | . as $e | if .alles then (if $e.quelle == "Zentrale" then "__alles__" else "__alles2__" end)
+            else (.ordner[] | if $e.quelle == "Zentrale" then . else "Speicher/" + . end) end]' <<<"$alt_plan")
+        cmd=$(jq -c --argjson o "$ordner_alt" '. + {ordner: $o}' <<<"$cmd")
+    fi
+    plan_bauen "$cmd" "$name" "$recht" "$titel" || return
+    plan=$PLAN; anzeige=$ANZEIGE
+    perms=$(perms_fuer "$recht")
+
+    if [ "$recht" != "$alt_recht" ] || [ "$alt_plan" = null ] \
+       || [ "$(jq -c 'sort_by(.quelle)' <<<"$plan")" != "$(jq -c 'sort_by(.quelle)' <<<"$alt_plan")" ]; then
+        zugriff_neu=true
+    fi
+    if [ "$zugriff_neu" = true ]; then
+        tok=$(admin_token)
+        regeln_entfernen "$tok" "$benutzer"
+        if ! rechte_anwenden "$tok" "$benutzer" "$plan" "$perms"; then
+            regeln_entfernen "$tok" "$benutzer"
+            if [ "$alt_plan" != null ] && rechte_anwenden "$tok" "$benutzer" "$alt_plan" "$(perms_fuer "$alt_recht")"; then
+                echo "[dateien] Gast „$benutzer“ ändern fehlgeschlagen, alter Zustand wiederhergestellt."
+                push "$titel" "Die neuen Rechte für $name ließen sich nicht sicher setzen. Es gilt wieder alles wie vorher."
+            else
+                echo "[dateien] Gast „$benutzer“ ändern fehlgeschlagen, Wiederherstellung auch."
+                push "$titel" "ACHTUNG: Die Rechte von $name ließen sich weder ändern noch zurücksetzen. Bitte im Gäste-Manager prüfen oder den Gast löschen."
+            fi
+            return
+        fi
+    fi
+    (
+        flock 9
+        jq --arg b "$benutzer" --arg n "$name" --arg r "$recht" --arg o "$anzeige" --arg e "$email" \
+           --argjson bis "$bis" --argjson z "$plan" \
+           'map(if .benutzer == $b then .name = $n | .recht = $r | .ordner = $o | .zugriff = $z | .email = $e | .bis = $bis else . end)' \
+           "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE"
+    ) 9>"$LOCK"
+    gaeste_melden
+    ordner_melden
+    local gueltig="unbegrenzt"
+    [ "$bis" -gt 0 ] && gueltig="bis $(TZ=Europe/Berlin date -d "@$bis" '+%d.%m.%Y %H:%M')"
+    local cf=""
+    if [ "$email" != "$alt_email" ]; then
+        cf="
+Cloudflare: "
+        [ -n "$alt_email" ] && cf="${cf}$alt_email aus der Regel „Gäste“ entfernen, "
+        [ -n "$email" ] && cf="${cf}$email in die Regel „Gäste“ eintragen." || cf="${cf}keine neue E-Mail eingetragen."
+    fi
+    echo "[dateien] Gast „$benutzer“ geändert ($recht, $anzeige, $gueltig)."
+    logbuch "Gast $name ($benutzer) geändert: $recht, Ordner $anzeige, $gueltig"
+    push "Dateien: Gast $name geändert" "Recht: $recht
+Ordner: $anzeige
+Zugang: $gueltig$cf"
 }
 
 # gast_entfernen BENUTZER GRUND(geloescht|abgelaufen)
@@ -363,6 +454,7 @@ befehl_ausfuehren() {
     case "$aktion" in
         gast_anlegen)  gast_anlegen "$cmd" ;;
         gast_passwort) gast_passwort "$cmd" ;;
+        gast_aendern)  gast_aendern "$cmd" ;;
         gast_loeschen) gast_entfernen "$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")" geloescht ;;
         ordner)        ordner_melden; gaeste_melden ;;
         melden)        alles_melden ;;
