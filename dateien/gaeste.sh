@@ -517,6 +517,7 @@ befehl_ausfuehren() {
         gast_loeschen) gast_entfernen "$(benutzername "$(jq -r '.benutzer // ""' <<<"$cmd")")" geloescht ;;
         ordner)        ordner_melden; gaeste_melden ;;
         backup_jetzt)  backup_jetzt ;;
+        diag_teilen)   diag_teilen ;;
         melden)        alles_melden ;;
         wochenbericht) wochenbericht_ablegen "$cmd" ;;
         alarm_archiv)  alarm_archiv "$cmd" ;;
@@ -609,4 +610,12 @@ extern_pruefen() {
     code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' https://kjellh.de/manifest.json)
     ha_post states/binary_sensor.kjellh_extern_erreichbar "$(jq -n --arg c "$code" --arg z "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{state: (if $c == "200" then "on" else "off" end), attributes: {friendly_name: "kjellh.de von außen erreichbar", device_class: "connectivity", http_status: $c, geprueft: $z}}')"
+}
+
+# TEMPORÄR (Diagnose für Freigabelinks)
+diag_teilen() {
+    local sw paths
+    sw=$(curl -s -m 10 http://127.0.0.1:8081/swagger/doc.json)
+    paths=$(jq -c '[.paths | to_entries[] | select(.key | test("share|public"; "i")) | {k: .key, m: (.value | keys), p: [.value[] | (.parameters // [])[]? | {n: .name, i: .in}], s: [.value[] | .summary]}]' <<<"$sw" 2>&1 | head -c 6000)
+    ha_post states/sensor.dateien_debug "$(jq -n --arg p "$paths" --arg d "$(jq -c '.definitions // .components.schemas | with_entries(select(.key | test("hare"))) | map_values(.properties | keys)' <<<"$sw" 2>&1 | head -c 3000)" '{state: "ok", attributes: {pfade: $p, modelle: $d}}')"
 }
