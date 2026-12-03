@@ -117,6 +117,15 @@ perms_alle() {
 
 # Zugriff planen: Liste aus „Fotos“, „Speicher/Bilder“, __neu__/__neu2__ (neuer Gast-Ordner), __alles__/__alles2__ (ganzer Stick).
 # Setzt PLAN = [{quelle, alles, ordner: [...], recht}] (Recht je Stick: cmd.rechte.{Zentrale,Speicher}, sonst cmd.recht, sonst $3), ANZEIGE und RECHT_TOP. Bei Fehler: Push mit dem Titel $4 und Rückgabe 1.
+# Speichergrenze je Ordner merken: PLAN[quelle].grenzen[pfad] = Zahl (GB; 0 = kein Platz) oder "u" (unbegrenzt)
+grenze_merken() {   # CMD QUELLE PFAD EINTRAG
+    local v
+    v=$(jq -c --arg k "$4" --arg q "$2" --arg p "$3" '((.grenzen // {})[$k]) // ((.alt_grenzen // {})[$q][$p]) // "u"
+        | (if type == "number" then . elif type == "string" then (try tonumber catch null) else null end) | if . != null and . >= 0 and . <= 100000 then ((. * 100 | floor) / 100) else "u" end' <<<"$1") || v='"u"'
+    [ -n "$v" ] || v='"u"'
+    PLAN=$(jq --arg q "$2" --arg p "$3" --argjson v "$v" 'map(if .quelle == $q then .grenzen = ((.grenzen // {}) + {($p): $v}) else . end)' <<<"$PLAN")
+}
+
 plan_bauen() {   # CMD NAME RECHT TITEL
     local cmd=$1 name=$2 recht=$3 titel=$4 liste eintrag q o wurzel
     PLAN='[]'; ANZEIGE=""
@@ -134,6 +143,7 @@ plan_bauen() {   # CMD NAME RECHT TITEL
             __alles__|""|/)
                 PLAN=$(jq --arg q "$q" 'if any(.[]; .quelle == $q) then map(if .quelle == $q then .alles = true else . end)
                     else . + [{quelle: $q, alles: true, ordner: []}] end' <<<"$PLAN")
+                grenze_merken "$cmd" "$q" "/" "$eintrag"
                 continue ;;
             __neu__) o=$(printf 'Gast-%s' "$name" | tr -d '/\\' | head -c 60); mkdir -p "$wurzel/$o" ;;
             *) if [[ "$o" == */* || "$o" == .* || "$o" == Papierkorb || ! -d "$wurzel/$o" ]]; then
@@ -142,13 +152,13 @@ plan_bauen() {   # CMD NAME RECHT TITEL
         esac
         PLAN=$(jq --arg q "$q" --arg o "$o" 'if any(.[]; .quelle == $q) then map(if .quelle == $q then .ordner = (.ordner + [$o] | unique) else . end)
             else . + [{quelle: $q, alles: false, ordner: [$o]}] end' <<<"$PLAN")
+        grenze_merken "$cmd" "$q" "/$o" "$eintrag"
     done < <(jq -r '.[]' <<<"$liste")
     # Ganzer Stick schlägt einzelne Ordner auf demselben Stick
-    PLAN=$(jq 'map(if .alles then .ordner = [] else . end)' <<<"$PLAN")
+    PLAN=$(jq 'map(if .alles then .ordner = [] | .grenzen = ((.grenzen // {}) | with_entries(select(.key == "/"))) else . end)' <<<"$PLAN")
     # Recht je Stick
     PLAN=$(jq --argjson c "$cmd" --arg d "$recht" 'def norm: if . == "laden" or . == "hochladen" then "laden" elif . == "alles" or . == "briefkasten" then . else "ansehen" end;
-        map(.recht = ((($c.rechte // {})[.quelle] // $c.recht // $d) | norm)
-            | .grenze = ((($c.grenzen // {})[.quelle] // 0) | if type == "number" then . elif type == "string" then (tonumber? // 0) else 0 end | if . > 0 and . <= 100000 then (. * 100 | floor) / 100 else 0 end))' <<<"$PLAN")
+        map(.recht = ((($c.rechte // {})[.quelle] // $c.recht // $d) | norm))' <<<"$PLAN")
     RECHT_TOP=$(jq -r '[.[].recht] | unique | if length == 1 then .[0] else "gemischt" end' <<<"$PLAN")
     # Briefkasten sieht keine Ordner, kann also nur in genau einen Ordner (bzw. einen ganzen Stick) einwerfen (je Stick)
     if jq -e 'any(.[]; .recht == "briefkasten" and ((if .alles then 1 else (.ordner | length) end) > 1))' >/dev/null <<<"$PLAN"; then
@@ -161,15 +171,10 @@ plan_bauen() {   # CMD NAME RECHT TITEL
 
 # Rechte und Ordner eines Gastes setzen und gegenprüfen. Rückgabe 0 = genau wie geplant, sonst 1.
 rechte_anwenden() {   # TOK BENUTZER PLAN RECHT [EXTRA-JSON]; RECHT = Standard, wenn ein Stick kein eigenes Recht hat; „zu“ sperrt alles
-    local tok=$1 benutzer=$2 plan=$3 recht=$4 extra=${5:-'{}'} scopes code q o
+    local tok=$1 benutzer=$2 plan=$3 recht=$4 extra=${5:-'{}'} loeschen=${6:-'{}'} scopes code q o
     # Speicher: ganzer Stick bzw. ein Ordner -> Startordner; mehrere Ordner -> Start „/“ plus Zugriffsregeln
-    # Speichergrenze je Stick (Gast darf insgesamt so viel hochladen); vorhandene Zähler-ID behalten, damit der Zähler nicht auf 0 springt
-    fb_api "$tok" GET "/api/users?username=$(uri "$benutzer")" >/dev/null
-    local qids; qids=$(jq -c '[(.scopes // [])[] | select(.quota.id != null) | {key: .name, value: .quota.id}] | from_entries' /tmp/fb_api.out 2>/dev/null || echo '{}')
-    [ -n "$qids" ] || qids='{}'
-    scopes=$(jq --argjson pm "$(perms_alle)" --arg d "$recht" --argjson qi "$qids" 'map({name: .quelle, permissions: ($pm[(if $d == "zu" then "zu" else (.recht // $d) end)] // $pm.ansehen),
-        scope: (if .alles then "/" elif (.ordner | length) == 1 then "/" + .ordner[0] else "/" end)}
-        + (if ((.grenze // 0) > 0) then {quota: ({limitBytes: ((.grenze * 1000000000) | floor), meter: "accounted"} + (if $qi[.quelle] then {id: $qi[.quelle]} else {} end))} else {} end))' <<<"$plan")
+    scopes=$(jq --argjson pm "$(perms_alle)" --arg d "$recht" 'map({name: .quelle, permissions: ($pm[(if $d == "zu" then "zu" else (.recht // $d) end)] // $pm.ansehen),
+        scope: (if .alles then "/" elif (.ordner | length) == 1 then "/" + .ordner[0] else "/" end)})' <<<"$plan")
     code=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$benutzer")" "$(jq -n --arg u "$benutzer" --argjson sc "$scopes" --argjson ex "$extra" \
         '{which: (["scopes"] + ($ex | keys)), data: ({username: $u, scopes: $sc} + $ex)}')")
     [ "$code" = 204 ] || [ "$code" = 200 ] || return 1
@@ -179,7 +184,6 @@ rechte_anwenden() {   # TOK BENUTZER PLAN RECHT [EXTRA-JSON]; RECHT = Standard, 
     # Gegenprobe: Speicher, Startordner, Rechte und Zugriffsregeln genau wie geplant
     fb_api "$tok" GET "/api/users?username=$(uri "$benutzer")" >/dev/null
     jq -e --argjson sc "$scopes" '([.scopes[] | {name, scope}] | sort_by(.name)) == ([$sc[] | {name, scope}] | sort_by(.name))
-        and (([.scopes[] | {name, g: (.quota.limitBytes // 0)}] | sort_by(.name)) == ([$sc[] | {name, g: (.quota.limitBytes // 0)}] | sort_by(.name)))
         and (.permissions.admin | not) and (.permissions.share | not)
         and (([.scopes[] | {name, permissions: (.permissions | {view, download, modify, delete, create})}] | sort_by(.name))
             == ([$sc[] | {name, permissions: (.permissions | {view, download, modify, delete, create})}] | sort_by(.name)))' \
@@ -190,7 +194,46 @@ rechte_anwenden() {   # TOK BENUTZER PLAN RECHT [EXTRA-JSON]; RECHT = Standard, 
             (to_entries | map(select(.value.allow.users | index($b))) | map(.key | ltrimstr("/") | rtrimstr("/")) | sort) == $e
             and ((.["/"].deny.users // []) | index($b)) != null' /tmp/fb_api.out >/dev/null 2>&1 || return 1
     done < <(jq -r '.[] | select((.alles | not) and (.ordner | length) > 1) | .quelle' <<<"$plan")
+    grenzen_anwenden "$tok" "$benutzer" "$plan" "$loeschen" || return 1
     return 0
+}
+
+# Speichergrenzen je Ordner setzen (Ordner-Quoten des Datei-Managers, nur für diesen Gast) und gegenprüfen.
+# Zahl > 0 = so viele GB (Ordnergröße insgesamt), 0 = kein Platz (1-Byte-Grenze), „u“ = unbegrenzt (keine Grenze).
+# LOESCHEN = {quelle: [pfade]}: zusätzlich zu entfernende alte Grenzen
+grenzen_anwenden() {   # TOK BENUTZER PLAN [LOESCHEN]
+    local tok=$1 benutzer=$2 plan=$3 loeschen=${4:-'{}'} q p w cur code
+    while IFS=$'\t' read -r q p w; do
+        code=$(fb_api "$tok" GET "/api/quotas?source=$(uri "$q")&path=$(uri "$p")&username=$(uri "$benutzer")")
+        cur=0; [ "$code" = 200 ] && cur=$(jq -r '.[0].limitBytes // 0' /tmp/fb_api.out 2>/dev/null); [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+        if [ "$w" -gt 0 ]; then
+            if [ "$cur" -eq "$w" ]; then continue
+            elif [ "$cur" -gt 0 ]; then
+                code=$(fb_api "$tok" PATCH "/api/quotas?username=$(uri "$benutzer")" "$(jq -nc --arg s "$q" --arg p "$p" --argjson l "$w" '{source: $s, path: $p, limitBytes: $l}')")
+            else
+                code=$(fb_api "$tok" POST /api/quotas "$(jq -nc --arg s "$q" --arg p "$p" --arg u "$benutzer" --argjson l "$w" '{source: $s, path: $p, username: $u, limitBytes: $l}')")
+            fi
+            [ "$code" = 200 ] || [ "$code" = 201 ] || [ "$code" = 204 ] || return 1
+        elif [ "$cur" -gt 0 ]; then
+            code=$(fb_api "$tok" DELETE "/api/quotas?source=$(uri "$q")&path=$(uri "$p")&username=$(uri "$benutzer")")
+            [ "$code" = 204 ] || [ "$code" = 200 ] || [ "$code" = 404 ] || return 1
+        fi
+        # Gegenprobe
+        code=$(fb_api "$tok" GET "/api/quotas?source=$(uri "$q")&path=$(uri "$p")&username=$(uri "$benutzer")")
+        cur=0; [ "$code" = 200 ] && cur=$(jq -r '.[0].limitBytes // 0' /tmp/fb_api.out 2>/dev/null); [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+        [ "$cur" -eq "$w" ] || return 1
+    done < <(jq -r --argjson l "$loeschen" '
+        ([.[] | .quelle as $q | (.grenzen // {}) | to_entries[] | [$q, .key, (if .value == "u" then 0 elif .value > 0 then ((.value * 1000000000) | floor) else 1 end)]]) as $soll
+        | ($soll + [ $l | to_entries[] | .key as $q | .value[] | . as $p | select(($soll | any(.[0] == $q and .[1] == $p)) | not) | [$q, $p, 0] ]) | .[] | @tsv' <<<"$plan")
+    return 0
+}
+
+# Alle Ordner-Grenzen eines Gastes entfernen (vor dem Löschen des Gastes)
+grenzen_entfernen() {   # TOK BENUTZER ZUGRIFF-JSON
+    local tok=$1 benutzer=$2 zugriff=$3 q p
+    while IFS=$'\t' read -r q p; do
+        fb_api "$tok" DELETE "/api/quotas?source=$(uri "$q")&path=$(uri "$p")&username=$(uri "$benutzer")" >/dev/null
+    done < <(jq -r '(. // [])[] | .quelle as $q | (.grenzen // {}) | keys[] | [$q, .] | @tsv' <<<"$zugriff")
 }
 
 gast_anlegen() {
@@ -341,8 +384,8 @@ gast_aendern() {
     if [ "$alt_plan" != null ] && ! jq -e 'has("rechte") or has("recht")' >/dev/null <<<"$cmd"; then
         cmd=$(jq -c --argjson a "$alt_plan" '. + {rechte: ($a | map({key: .quelle, value: .recht}) | from_entries)}' <<<"$cmd")
     fi
-    if [ "$alt_plan" != null ] && ! jq -e 'has("grenzen")' >/dev/null <<<"$cmd"; then
-        cmd=$(jq -c --argjson a "$alt_plan" '. + {grenzen: ($a | map({key: .quelle, value: (.grenze // 0)}) | from_entries)}' <<<"$cmd")
+    if [ "$alt_plan" != null ]; then
+        cmd=$(jq -c --argjson a "$alt_plan" '. + {alt_grenzen: ($a | map({key: .quelle, value: (.grenzen // {})}) | from_entries)}' <<<"$cmd")
     fi
     jetzt=$(date +%s)
     tage=$(jq -r '.tage // ""' <<<"$cmd")
@@ -376,9 +419,10 @@ gast_aendern() {
     if [ "$zugriff_neu" = true ]; then
         tok=$(admin_token)
         regeln_entfernen "$tok" "$benutzer"
-        if ! rechte_anwenden "$tok" "$benutzer" "$plan" "$standard"; then
+        local weg; weg=$(jq -nc --argjson a "${alt_plan:-null}" --argjson n "$plan" '[($a // []), $n] | add | group_by(.quelle) | map({key: .[0].quelle, value: ([.[] | (.grenzen // {}) | keys[]] | unique)}) | from_entries')
+        if ! rechte_anwenden "$tok" "$benutzer" "$plan" "$standard" '{}' "$weg"; then
             regeln_entfernen "$tok" "$benutzer"
-            if [ "$alt_plan" != null ] && rechte_anwenden "$tok" "$benutzer" "$alt_plan" "$standard"; then
+            if [ "$alt_plan" != null ] && rechte_anwenden "$tok" "$benutzer" "$alt_plan" "$standard" '{}' "$weg"; then
                 echo "[dateien] Gast „$benutzer“ ändern fehlgeschlagen, alter Zustand wiederhergestellt."
                 push "$titel" "Die neuen Rechte für $name ließen sich nicht sicher setzen. Es gilt wieder alles wie vorher."
             else
@@ -408,7 +452,7 @@ Cloudflare: "
     fi
     echo "[dateien] Gast „$benutzer“ geändert ($recht, $anzeige, $gueltig)."
     logbuch "Gast $name ($benutzer) geändert: $recht, Ordner $anzeige, $gueltig"
-    push "Dateien: Gast $name geändert" "Recht: $(jq -r 'map(.quelle + ": " + .recht + (if (.grenze // 0) > 0 then " (max. " + (.grenze | tostring) + " GB)" else "" end)) | join(", ")' <<<"$plan")
+    push "Dateien: Gast $name geändert" "Recht: $(jq -r 'map(.quelle + ": " + .recht + (if ((.grenzen // {}) | map(select(. != "u")) | length) > 0 then " (Grenzen: " + ((.grenzen // {}) | to_entries | map((.key | ltrimstr("/")) + "=" + (if .value == "u" then "∞" else (.value | tostring) + " GB" end)) | join(", ")) + ")" else "" end)) | join(", ")' <<<"$plan")
 Ordner: $anzeige
 Zugang: $gueltig$cf"
 }
@@ -421,6 +465,7 @@ gast_entfernen() {
     name=$(jq -r .name <<<"$eintrag"); email=$(jq -r .email <<<"$eintrag")
     tok=$(admin_token)
     regeln_entfernen "$tok" "$benutzer"
+    grenzen_entfernen "$tok" "$benutzer" "$(jq -c '.zugriff // []' <<<"$eintrag")"
     code=$(fb_api "$tok" DELETE "/api/users?username=$(uri "$benutzer")")
     if [ "$code" != 200 ] && [ "$code" != 204 ] && [ "$code" != 404 ]; then
         echo "[dateien] Gast löschen fehlgeschlagen (HTTP $code)."
