@@ -87,7 +87,7 @@ ordner_melden() {
 gaeste_melden() {
     ha_post states/sensor.dateien_gaeste "$(jq '{state: length, attributes: {
         friendly_name: "Dateien: Gäste", icon: "mdi:account-multiple",
-        gaeste: [ .[] | {name, benutzer, recht, ordner, email, zugriff: (.zugriff // []),
+        gaeste: [ .[] | {name, benutzer, recht, ordner, email, zugriff: (.zugriff // []), gesperrt: (.gesperrt // false),
                   bis: (if .bis > 0 then (.bis | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
                   erste_anmeldung: (if .erste_anmeldung then (.erste_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
                   letzte_anmeldung: (if .letzte_anmeldung then (.letzte_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end), modus: (.modus // "einmalig")} ]}}' "$GAESTE")"
@@ -268,6 +268,43 @@ $cf" ;;
     ha_post events/dateien_gast_angelegt "$(jq -n --arg b "$benutzer" --arg r "$recht" --arg o "$anzeige" '{benutzer: $b, recht: $r, ordner: $o}')"
 }
 
+# Gesperrter Gast: alle Rechte aus (wirkt sofort, auch bei schon angemeldeten Geräten)
+PERMS_ZU='{"view":false,"download":false,"modify":false,"delete":false,"create":false,"configured":true}'
+
+# gast_sperren BENUTZER EINTRAG true|false – Gast vorübergehend sperren (Passwort ungültig + alle Rechte aus) bzw. wieder freigeben (neues Einmal-Passwort)
+gast_sperren() {
+    local benutzer=$1 eintrag=$2 sperren=$3 titel="Dateien: Gast nicht gesperrt" tok pw name plan recht code
+    name=$(jq -r .name <<<"$eintrag"); plan=$(jq -c '.zugriff // null' <<<"$eintrag"); recht=$(jq -r .recht <<<"$eintrag")
+    if [ "$plan" = null ]; then push "$titel" "Von $name sind die Ordner nicht gespeichert, das Sperren geht nicht."; return; fi
+    tok=$(admin_token)
+    if [ "$sperren" = true ]; then
+        pw=$(zufallspasswort)   # wird nirgends gespeichert: das alte Passwort ist damit ungültig
+        code=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$benutzer")" "$(jq -n --arg u "$benutzer" --arg p "$pw" \
+            '{which: ["password", "requirePasswordChange"], data: {username: $u, password: $p, requirePasswordChange: true}}')")
+        pw=""
+        if { [ "$code" != 200 ] && [ "$code" != 204 ]; } || ! rechte_anwenden "$tok" "$benutzer" "$plan" "$PERMS_ZU"; then
+            echo "[dateien] Gast „$benutzer“ sperren fehlgeschlagen."
+            push "$titel" "$name konnte nicht sicher gesperrt werden. Bitte im Gäste-Manager prüfen."; return
+        fi
+        ( flock 9; jq --arg b "$benutzer" 'map(if .benutzer == $b then .gesperrt = true else . end)' "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE" ) 9>"$LOCK"
+        einmal_loeschen "$benutzer"
+        gaeste_melden
+        echo "[dateien] Gast „$benutzer“ gesperrt."
+        logbuch "Gast $name ($benutzer) gesperrt"
+        push "Dateien: Gast $name gesperrt" "$name kommt nicht mehr in den Datei-Manager, bis du ihn im Gäste-Manager wieder freigibst."
+    else
+        if ! rechte_anwenden "$tok" "$benutzer" "$plan" "$(perms_fuer "$recht")"; then
+            rechte_anwenden "$tok" "$benutzer" "$plan" "$PERMS_ZU" >/dev/null
+            echo "[dateien] Gast „$benutzer“ freigeben fehlgeschlagen."
+            push "Dateien: Gast nicht freigegeben" "Die Rechte von $name ließen sich nicht sicher setzen. Er bleibt gesperrt."; return
+        fi
+        ( flock 9; jq --arg b "$benutzer" 'map(if .benutzer == $b then .gesperrt = false else . end)' "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE" ) 9>"$LOCK"
+        echo "[dateien] Gast „$benutzer“ freigegeben."
+        logbuch "Gast $name ($benutzer) wieder freigegeben"
+        gast_passwort "$(jq -nc --arg b "$benutzer" '{benutzer: $b, modus: "einmalig"}')"   # meldet auch den Gast neu
+    fi
+}
+
 # gast_aendern: Rechte, Ordner, Zugangsdauer, E-Mail und Anzeigename eines bestehenden Gastes ändern (Passwort: gast_passwort).
 # Felder (alle außer benutzer optional, was fehlt bleibt wie es ist): name, email, recht, ordner [Liste], tage (ab jetzt; 0 = unbegrenzt)
 gast_aendern() {
@@ -278,6 +315,9 @@ gast_aendern() {
     [ -n "$eintrag" ] || { push "$titel" "Den Gast „$benutzer“ gibt es nicht."; return; }
     alt_plan=$(jq -c '.zugriff // null' <<<"$eintrag"); alt_recht=$(jq -r .recht <<<"$eintrag")
     alt_email=$(jq -r '.email // ""' <<<"$eintrag"); alt_bis=$(jq -r '.bis // 0' <<<"$eintrag")
+    local gesperrt plus
+    gesperrt=$(jq -r '.gesperrt // false' <<<"$eintrag")
+    if jq -e 'has("gesperrt")' >/dev/null <<<"$cmd"; then gast_sperren "$benutzer" "$eintrag" "$(jq -r '.gesperrt' <<<"$cmd")"; return; fi
     name=$(jq -r '.name // ""' <<<"$cmd" | head -c 40); [ -n "$name" ] || name=$(jq -r .name <<<"$eintrag")
     if jq -e 'has("email")' >/dev/null <<<"$cmd"; then email=$(jq -r '.email // ""' <<<"$cmd" | head -c 100); else email=$alt_email; fi
     recht=$(jq -r '.recht // ""' <<<"$cmd"); [ -n "$recht" ] && recht=$(recht_pruefen "$recht") || recht=$alt_recht
@@ -286,6 +326,11 @@ gast_aendern() {
     if [[ "$tage" =~ ^[0-9]+$ ]]; then
         if [ "$tage" -gt 0 ]; then bis=$((jetzt + tage * 86400)); else bis=0; fi
     else bis=$alt_bis; fi
+    # Verlängern: plus_tage zählt ab dem bisherigen Ablauf (oder ab jetzt, falls schon abgelaufen); unbegrenzte Gäste bleiben unbegrenzt
+    plus=$(jq -r '.plus_tage // ""' <<<"$cmd")
+    if [[ "$plus" =~ ^[0-9]+$ ]] && [ "$plus" -gt 0 ] && [ "$alt_bis" -gt 0 ]; then
+        bis=$(( (alt_bis > jetzt ? alt_bis : jetzt) + plus * 86400 ))
+    fi
 
     # Ordner: nicht mitgeschickt = bisherige behalten
     if jq -e '(.ordner | type) == "array" and (.ordner | length) == 0' >/dev/null <<<"$cmd"; then
@@ -300,6 +345,9 @@ gast_aendern() {
     plan_bauen "$cmd" "$name" "$recht" "$titel" || return
     plan=$PLAN; anzeige=$ANZEIGE
     perms=$(perms_fuer "$recht")
+    local alt_perms; alt_perms=$(perms_fuer "$alt_recht")
+    # Gesperrte Gäste bleiben gesperrt (alle Rechte aus), bis sie freigegeben werden
+    if [ "$gesperrt" = true ]; then perms=$PERMS_ZU; alt_perms=$PERMS_ZU; fi
 
     if [ "$recht" != "$alt_recht" ] || [ "$alt_plan" = null ] \
        || [ "$(jq -c 'sort_by(.quelle)' <<<"$plan")" != "$(jq -c 'sort_by(.quelle)' <<<"$alt_plan")" ]; then
@@ -310,7 +358,7 @@ gast_aendern() {
         regeln_entfernen "$tok" "$benutzer"
         if ! rechte_anwenden "$tok" "$benutzer" "$plan" "$perms"; then
             regeln_entfernen "$tok" "$benutzer"
-            if [ "$alt_plan" != null ] && rechte_anwenden "$tok" "$benutzer" "$alt_plan" "$(perms_fuer "$alt_recht")"; then
+            if [ "$alt_plan" != null ] && rechte_anwenden "$tok" "$benutzer" "$alt_plan" "$alt_perms"; then
                 echo "[dateien] Gast „$benutzer“ ändern fehlgeschlagen, alter Zustand wiederhergestellt."
                 push "$titel" "Die neuen Rechte für $name ließen sich nicht sicher setzen. Es gilt wieder alles wie vorher."
             else
@@ -410,6 +458,7 @@ gast_passwort() {
     eintrag=$(jq -c --arg b "$benutzer" 'first(.[] | select(.benutzer == $b)) // empty' "$GAESTE")
     [ -n "$eintrag" ] || { push "Dateien: Passwort nicht geändert" "Den Gast „$benutzer“ gibt es nicht."; return; }
     name=$(jq -r .name <<<"$eintrag")
+    if [ "$(jq -r '.gesperrt // false' <<<"$eintrag")" = true ]; then push "Dateien: Passwort nicht geändert" "$name ist gesperrt. Bitte erst im Gäste-Manager freigeben."; return; fi
     modus=$(jq -r '.modus // "einmalig"' <<<"$cmd")
     if [ "$modus" = festlegen ]; then
         pw=$(jq -r '.passwort // ""' <<<"$cmd")
