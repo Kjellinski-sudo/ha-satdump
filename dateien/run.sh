@@ -255,7 +255,12 @@ FB_PID=$!
 # Befehle aus Home Assistant (Gäste anlegen/löschen), eine JSON-Zeile je Befehl
 while kill -0 "$FB_PID" 2>/dev/null; do
     if read -r -t 5 zeile; then
-        befehl_ausfuehren "$zeile"
+        befehl_ausfuehren "$zeile" 2>/tmp/befehl.err
+        if [ -s /tmp/befehl.err ]; then
+            cat /tmp/befehl.err
+            ha_post states/sensor.dateien_debug "$(jq -n --arg e "$(head -c 1500 /tmp/befehl.err | tr -cd '[:print:]
+')" --arg z "$(jq -r '.aktion // ""' <<<"$zeile" 2>/dev/null)" '{state: "fehler", attributes: {aktion: $z, text: $e}}')"
+        fi
     elif [ $? -le 128 ]; then
         sleep 5   # stdin zu (kein Home Assistant angebunden)
     fi
