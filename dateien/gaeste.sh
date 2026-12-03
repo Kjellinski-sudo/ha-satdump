@@ -147,7 +147,8 @@ plan_bauen() {   # CMD NAME RECHT TITEL
     PLAN=$(jq 'map(if .alles then .ordner = [] else . end)' <<<"$PLAN")
     # Recht je Stick
     PLAN=$(jq --argjson c "$cmd" --arg d "$recht" 'def norm: if . == "laden" or . == "hochladen" then "laden" elif . == "alles" or . == "briefkasten" then . else "ansehen" end;
-        map(.recht = ((($c.rechte // {})[.quelle] // $c.recht // $d) | norm))' <<<"$PLAN")
+        map(.recht = ((($c.rechte // {})[.quelle] // $c.recht // $d) | norm)
+            | .grenze = ((($c.grenzen // {})[.quelle] // 0) | if type == "number" then . elif type == "string" then (tonumber? // 0) else 0 end | if . > 0 and . <= 100000 then (. * 100 | floor) / 100 else 0 end))' <<<"$PLAN")
     RECHT_TOP=$(jq -r '[.[].recht] | unique | if length == 1 then .[0] else "gemischt" end' <<<"$PLAN")
     # Briefkasten sieht keine Ordner, kann also nur in genau einen Ordner (bzw. einen ganzen Stick) einwerfen (je Stick)
     if jq -e 'any(.[]; .recht == "briefkasten" and ((if .alles then 1 else (.ordner | length) end) > 1))' >/dev/null <<<"$PLAN"; then
@@ -162,8 +163,13 @@ plan_bauen() {   # CMD NAME RECHT TITEL
 rechte_anwenden() {   # TOK BENUTZER PLAN RECHT [EXTRA-JSON]; RECHT = Standard, wenn ein Stick kein eigenes Recht hat; „zu“ sperrt alles
     local tok=$1 benutzer=$2 plan=$3 recht=$4 extra=${5:-'{}'} scopes code q o
     # Speicher: ganzer Stick bzw. ein Ordner -> Startordner; mehrere Ordner -> Start „/“ plus Zugriffsregeln
-    scopes=$(jq --argjson pm "$(perms_alle)" --arg d "$recht" 'map({name: .quelle, permissions: ($pm[(if $d == "zu" then "zu" else (.recht // $d) end)] // $pm.ansehen),
-        scope: (if .alles then "/" elif (.ordner | length) == 1 then "/" + .ordner[0] else "/" end)})' <<<"$plan")
+    # Speichergrenze je Stick (Gast darf insgesamt so viel hochladen); vorhandene Zähler-ID behalten, damit der Zähler nicht auf 0 springt
+    fb_api "$tok" GET "/api/users?username=$(uri "$benutzer")" >/dev/null
+    local qids; qids=$(jq -c '[(.scopes // [])[] | select(.quota.id != null) | {key: .name, value: .quota.id}] | from_entries' /tmp/fb_api.out 2>/dev/null || echo '{}')
+    [ -n "$qids" ] || qids='{}'
+    scopes=$(jq --argjson pm "$(perms_alle)" --arg d "$recht" --argjson qi "$qids" 'map({name: .quelle, permissions: ($pm[(if $d == "zu" then "zu" else (.recht // $d) end)] // $pm.ansehen),
+        scope: (if .alles then "/" elif (.ordner | length) == 1 then "/" + .ordner[0] else "/" end)}
+        + (if ((.grenze // 0) > 0) then {quota: ({limitBytes: ((.grenze * 1000000000) | floor), meter: "accounted"} + (if $qi[.quelle] then {id: $qi[.quelle]} else {} end))} else {} end))' <<<"$plan")
     code=$(fb_api "$tok" PATCH "/api/users?username=$(uri "$benutzer")" "$(jq -n --arg u "$benutzer" --argjson sc "$scopes" --argjson ex "$extra" \
         '{which: (["scopes"] + ($ex | keys)), data: ({username: $u, scopes: $sc} + $ex)}')")
     [ "$code" = 204 ] || [ "$code" = 200 ] || return 1
@@ -173,6 +179,7 @@ rechte_anwenden() {   # TOK BENUTZER PLAN RECHT [EXTRA-JSON]; RECHT = Standard, 
     # Gegenprobe: Speicher, Startordner, Rechte und Zugriffsregeln genau wie geplant
     fb_api "$tok" GET "/api/users?username=$(uri "$benutzer")" >/dev/null
     jq -e --argjson sc "$scopes" '([.scopes[] | {name, scope}] | sort_by(.name)) == ([$sc[] | {name, scope}] | sort_by(.name))
+        and (([.scopes[] | {name, g: (.quota.limitBytes // 0)}] | sort_by(.name)) == ([$sc[] | {name, g: (.quota.limitBytes // 0)}] | sort_by(.name)))
         and (.permissions.admin | not) and (.permissions.share | not)
         and (([.scopes[] | {name, permissions: (.permissions | {view, download, modify, delete, create})}] | sort_by(.name))
             == ([$sc[] | {name, permissions: (.permissions | {view, download, modify, delete, create})}] | sort_by(.name)))' \
@@ -334,6 +341,9 @@ gast_aendern() {
     if [ "$alt_plan" != null ] && ! jq -e 'has("rechte") or has("recht")' >/dev/null <<<"$cmd"; then
         cmd=$(jq -c --argjson a "$alt_plan" '. + {rechte: ($a | map({key: .quelle, value: .recht}) | from_entries)}' <<<"$cmd")
     fi
+    if [ "$alt_plan" != null ] && ! jq -e 'has("grenzen")' >/dev/null <<<"$cmd"; then
+        cmd=$(jq -c --argjson a "$alt_plan" '. + {grenzen: ($a | map({key: .quelle, value: (.grenze // 0)}) | from_entries)}' <<<"$cmd")
+    fi
     jetzt=$(date +%s)
     tage=$(jq -r '.tage // ""' <<<"$cmd")
     if [[ "$tage" =~ ^[0-9]+$ ]]; then
@@ -398,7 +408,7 @@ Cloudflare: "
     fi
     echo "[dateien] Gast „$benutzer“ geändert ($recht, $anzeige, $gueltig)."
     logbuch "Gast $name ($benutzer) geändert: $recht, Ordner $anzeige, $gueltig"
-    push "Dateien: Gast $name geändert" "Recht: $(jq -r 'map(.quelle + ": " + .recht) | join(", ")' <<<"$plan")
+    push "Dateien: Gast $name geändert" "Recht: $(jq -r 'map(.quelle + ": " + .recht + (if (.grenze // 0) > 0 then " (max. " + (.grenze | tostring) + " GB)" else "" end)) | join(", ")' <<<"$plan")
 Ordner: $anzeige
 Zugang: $gueltig$cf"
 }
