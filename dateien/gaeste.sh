@@ -89,7 +89,8 @@ gaeste_melden() {
         friendly_name: "Dateien: Gäste", icon: "mdi:account-multiple",
         gaeste: [ .[] | {name, benutzer, recht, ordner, email,
                   bis: (if .bis > 0 then (.bis | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
-                  erste_anmeldung: (if .erste_anmeldung then (.erste_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end)} ]}}' "$GAESTE")"
+                  erste_anmeldung: (if .erste_anmeldung then (.erste_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end),
+                  letzte_anmeldung: (if .letzte_anmeldung then (.letzte_anmeldung | strftime("%Y-%m-%dT%H:%M:%SZ")) else null end), modus: (.modus // "einmalig")} ]}}' "$GAESTE")"
     passwoerter_melden
 }
 
@@ -291,16 +292,19 @@ gaeste_ablauf_pruefen() {
 
 # Aus der Log-Zeile: erste Anmeldung eines Gastes erkennen (200 = drin, 403 = muss Passwort ändern)
 gast_anmeldung_pruefen() {
-    local benutzer=$1 eintrag
+    local benutzer=$1 eintrag erste=false
     benutzer=$(printf '%s' "$benutzer" | tr '[:upper:]' '[:lower:]')
-    eintrag=$(jq -c --arg b "$benutzer" 'first(.[] | select(.benutzer == $b and .erste_anmeldung == null)) // empty' "$GAESTE")
+    eintrag=$(jq -c --arg b "$benutzer" 'first(.[] | select(.benutzer == $b)) // empty' "$GAESTE")
     [ -n "$eintrag" ] || return
+    [ "$(jq -r '.erste_anmeldung // "nie"' <<<"$eintrag")" = nie ] && erste=true
     (
         flock 9
-        jq --arg b "$benutzer" --argjson j "$(date +%s)" 'map(if .benutzer == $b then .erste_anmeldung = $j else . end)' \
+        jq --arg b "$benutzer" --argjson j "$(date +%s)" --argjson e "$erste" \
+            'map(if .benutzer == $b then (.letzte_anmeldung = $j) | (if $e then .erste_anmeldung = $j else . end) else . end)' \
             "$GAESTE" > "$GAESTE.neu" && mv "$GAESTE.neu" "$GAESTE"
     ) 9>"$LOCK"
     gaeste_melden
+    [ "$erste" = true ] || return
     [ "$(jq -r '.modus // "einmalig"' <<<"$eintrag")" = dauerhaft ] || einmal_loeschen "$benutzer"
     logbuch "Gast $(jq -r .name <<<"$eintrag") hat sich zum ersten Mal angemeldet"
     push "Dateien: Gast $(jq -r .name <<<"$eintrag") meldet sich an" "$(jq -r .name <<<"$eintrag") hat sich zum ersten Mal im Datei-Manager angemeldet."
